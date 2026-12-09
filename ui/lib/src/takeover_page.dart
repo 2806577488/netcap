@@ -58,7 +58,7 @@ class TakeoverDraft {
     if (tun) {
       out.add('--tun');
       out.add('--tun-takeover');
-      if (tunAdapter.trim().isNotEmpty) out.addAll(['--tun-adapter', tunAdapter.trim()]);
+      if (tunAdapter.trim().isNotEmpty) out.addAll(['--tun-name', tunAdapter.trim()]);
       if (tunAddress.trim().isNotEmpty) out.addAll(['--tun-address', tunAddress.trim()]);
       out.addAll(['--tun-seconds', '$tunSeconds']);
     } else if (systemProxy) {
@@ -362,7 +362,7 @@ class _TakeoverPageState extends State<TakeoverPage> {
             _field('链式上游（--upstream）：接管时必须填', _upstreamCtrl, '例如 127.0.0.1:7890',
                 (v) => _d = _d.copyWith(upstream: v)),
             const SizedBox(height: 6),
-            _field('网卡名字（--tun-adapter）', _adapterCtrl, '留空就用 netcap',
+            _field('网卡名字（--tun-name）', _adapterCtrl, '留空就用 netcap',
                 (v) => _d = _d.copyWith(tunAdapter: v)),
             const SizedBox(height: 6),
             _field('隧道地址（--tun-address）', _addressCtrl, '留空自动选',

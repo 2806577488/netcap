@@ -1476,7 +1476,7 @@ std::string rule_syntax_help() {
          "  the rest of the line: write them last, and put one per rule.\n"
          "  Response options only rewrite; a rule with just those never blocks.\n"
          "  not supported        lookaround/backreference regexps, /.../ URL patterns,\n"
-         "                       brotli/zstd bodies, ranged or streamed responses\n";
+         "                       zstd bodies, ranged or streamed responses\n";
 }
 
 }  // namespace netcap

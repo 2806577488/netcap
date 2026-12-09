@@ -130,7 +130,7 @@ class NetcapRequest {
 
   /// Take the whole machine's traffic through a Wintun adapter (`--tun`), and
   /// own the default routes while this process runs (`--tun --tun-takeover`).
-  /// [tunAdapter] names the adapter to create or reuse (`--tun-adapter`).
+  /// [tunAdapter] names the adapter to create or reuse (`--tun-name`).
   final bool tun;
   final bool tunTakeover;
   final String tunAdapter;
@@ -223,7 +223,7 @@ class NetcapRequest {
       if (upstream.trim().isNotEmpty) a.addAll(['--upstream', upstream.trim()]);
       if (tun || tunTakeover) {
         a.add('--tun');
-        if (tunAdapter.trim().isNotEmpty) a.addAll(['--tun-adapter', tunAdapter.trim()]);
+        if (tunAdapter.trim().isNotEmpty) a.addAll(['--tun-name', tunAdapter.trim()]);
         if (tunTakeover) a.add('--tun-takeover');
         return a;
       }

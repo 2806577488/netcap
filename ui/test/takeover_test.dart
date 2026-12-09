@@ -115,8 +115,8 @@ void main() {
       final args = r.toArgs();
       expect(args, contains('--tun'));
       expect(args, contains('--tun-takeover'));
-      expect(args.sublist(args.indexOf('--tun-adapter'), args.indexOf('--tun-adapter') + 2),
-          ['--tun-adapter', 'netcap2']);
+      expect(args.sublist(args.indexOf('--tun-name'), args.indexOf('--tun-name') + 2),
+          ['--tun-name', 'netcap2']);
       // netcap serves the tunnel or the proxy, never both: asking for --serve
       // here would silently never start the proxy.
       expect(args, isNot(contains('--serve')));
@@ -146,7 +146,7 @@ void main() {
       final args = r.toArgs();
       expect(args, isNot(contains('--tun')));
       expect(args, isNot(contains('--tun-takeover')));
-      expect(args, isNot(contains('--tun-adapter')));
+      expect(args, isNot(contains('--tun-name')));
     });
   });
 

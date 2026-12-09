@@ -201,7 +201,7 @@ void main() {
         tun: true, tunAdapter: 'netcap2', tunAddress: '10.7.0.1/24', upstream: '127.0.0.1:7890');
     expect(
         tun.args,
-        ['--tun', '--tun-takeover', '--tun-adapter', 'netcap2', '--tun-address', '10.7.0.1/24',
+        ['--tun', '--tun-takeover', '--tun-name', 'netcap2', '--tun-address', '10.7.0.1/24',
          '--tun-seconds', '12', '--upstream', '127.0.0.1:7890']);
     expect(tun.summary, contains('备用方式：虚拟网卡'));
   });

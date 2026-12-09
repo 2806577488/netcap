@@ -353,7 +353,7 @@ void print_usage(std::FILE* out) {  std::fprintf(out,
                "                                (needs -w <directory>; index.json lists them)\n"
                "      --block <filter>          intercept matching traffic (nothing happens\n"
                "                                without this option; see --block-mode)\n"
-               "      --block-mode <m>          dry-run (default) | cut | kill | both\n"
+               "      --block-mode <m>          cut (default) | dry-run | kill | both\n"
                "      --block-max <n>           stop after n actions (default 32, 0 = no cap)\n"
                "                                ('-' = stdout; then the packet log goes to stderr)\n"
                "  -v, --verbose                 full field-by-field dump per packet\n"
