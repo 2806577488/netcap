@@ -17,6 +17,7 @@
 | 只想安静地上网，不想编译 | **[docs/beginner.md](docs/beginner.md)** | 下载哪个文件、双击哪个、怎么开、怎么关、出问题怎么还原 |
 | 技术爱好者 / 高级用户 | **[docs/advanced.md](docs/advanced.md)** | 命令行全套、自己写规则、链上游、HTTPS 解密、TUN、日志排错 |
 | 专业技术人员 | **[docs/professional.md](docs/professional.md)** | 架构与模块、协议与算法实现、安全模型、能力边界与已知缺陷 |
+| 想知道接下来做什么 | **[ROADMAP.md](ROADMAP.md)** | 已完成的能力、下一步的优先级与验收标准、还没拍板的事 |
 | 想追某段代码的来龙去脉 | [docs/devlog.md](docs/devlog.md) | 开发过程与实测记录（长文，原 README 归档） |
 
 ## 30 秒上手
