@@ -62,7 +62,7 @@ netcap 的起点是一个**不依赖 libpcap** 的抓包与协议解析工具，
 | `http.hpp` `http2.hpp` `httpframe.hpp` | HTTP/1.1 解析、HTTP/2 帧层 + 完整 HPACK | 不解释流优先级/依赖 |
 | `tls.hpp` `tls12.hpp` `tls13.hpp` | 记录层、握手、密钥派生与解密 | 无会话恢复、无 0-RTT、无客户端证书、无 KeyUpdate |
 | `crypto.hpp` + 曲线/证书 | SHA-1/256/384/512、MD5、HMAC、HKDF、TLS PRF、AES-(GCM/CBC/CTR)、ChaCha20-Poly1305、P-256/P-521/X25519、X.509、RSA(PKCS#1 v1.5) | 无 Ed25519；AES 为标量实现（无 AES-NI）；RSA 签名走 CNG |
-| `rules.hpp` | Adblock/uBlock 子集 + hosts 语法、`$badfilter`、字面量索引 | `/正则/` URL 模式、`$denyallow` 不支持 |
+| `rules.hpp` | Adblock/uBlock 子集 + hosts 语法、`$badfilter`、字面量索引、响应谓词（`$body=`/`$resp-header=`） | `/正则/` URL 模式、`$denyallow` 不支持；谓词与改写不能同行 |
 | `cosmetic.hpp` | `##` / `#@#` / `#?#` / `#$#`，程序化选择器编译成页面内小程序 | `#%#` scriptlet 明确跳过 |
 | `rewrite.hpp` | 响应头/体改写、分块解帧、gzip/deflate/br | HTTP/2 响应不改；206/304/101/流式跳过 |
 | `blocker.hpp` | 本地拦截代理：CONNECT、MITM、点选器、事件流 | 只讲 HTTP/1.1；并发为线程/连接 |
@@ -95,6 +95,12 @@ netcap 的起点是一个**不依赖 libpcap** 的抓包与协议解析工具，
   - **`generic_unkeyed_`**：纯通配或字面量过短的规则，每次都测。
 - 判定语义：最具体的匹配胜出，`$important` 的拦截规则压过 `@@` 例外；例外命中时决策里带 `allowed_by_exception`。
 - `$badfilter` 在列表加载完后统一结算：它自己不拦任何东西，只把「模式与选项完全一致（除本项外）」的规则标记为 disabled。
+- **响应谓词**（`$body=` / `$resp-header=`，netcap 扩展）：决策点不在请求前，而在响应到达之后。
+  `Rule::action()` 对这类规则一律返回 `None`，`decide()` 直接跳过（否则 `@@` 会在请求阶段无条件放行）；
+  真正判定由 `decide_response(request, ResponseFacts)` 完成，`ResponseFacts.body` 是已解帧、已解压的文本体。
+  代理只有在 `response_predicate_may_apply(request)` 为真时才缓冲整条响应——没有谓词的列表行为完全不变。
+  多个谓词是 AND，优先级仍是 `$important` > `@@` > block；谓词与 `$replace`/`$redirect` 等混写会在加载时被拒。
+  详见 [规则层特征检测](rule-layer-detection.md)。
 - 自测里有**索引 vs 全扫描的差分**（开/关 `set_literal_index()`，命中结果必须逐字一致），这是索引漏规则的最后一道护栏。
 
 响应型选项（`$csp/$header/$removeheader/$removecookie/$replace/$css/$script/$removeparam/$redirect`）

@@ -73,6 +73,7 @@ cd ui; flutter build windows --release   # 构建界面（需要 Flutter SDK）
 
 除此之外还有：`--mitm`（HTTPS 中间人解密）、元素隐藏（`##`）、点选元素生成规则、
 `$replace` / `$css` / `$script` / `$csp` / `$removeheader` / `$removecookie` 响应改写、
+**按响应内容判定**（`$body=` / `$resp-header=`，见 [规则层特征检测](docs/rule-layer-detection.md)）、
 `--follow` / `--jsonl` / `--log-file` 事件流，以及一个 Flutter 界面。
 
 ## 先说清楚它不能做什么

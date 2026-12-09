@@ -168,6 +168,8 @@ $removecookie=tracker     删某个 Set-Cookie（`*` = 全删）
 $replace=/ads/ad/gi       用正则改响应体
 $css=body{display:none}   在 </head> 前塞一段 <style>
 $script=console.log(1)    在 </head> 前塞一段 <script>
+$body=/pattern/i          按响应体判定（netcap 扩展，见下）
+$resp-header=/pattern/i   按响应头判定（netcap 扩展）
 0.0.0.0 ads.example.com   hosts 写法也认（一行一个域名也行）
 ! 注释                    [Adblock Plus 2.0] 头部会跳过
 ```
@@ -176,12 +178,32 @@ $script=console.log(1)    在 </head> 前塞一段 <script>
 `##.x { remove: true; }`（真删节点，不是隐藏）。带 `:has()` / `:upward()` / `:contains()` 这类需要
 看 DOM 的选择器会编译成小程序，由注入页面里的小引擎执行。
 
-**两个坑：**
+**三个坑：**
 
 1. `$replace` / `$css` / `$script` / `$csp` / `$header` 吃**自由文本，会吞掉整行剩下的部分**，
    所以每条规则只放一个，且放在选项的最后。
 2. 只带响应型选项的规则**不会拦截**——它让请求过去、改回来的东西（和 AdGuard 的语义一致）。
    想既拦又改，写成两条。
+3. 谓词规则（`$body=` / `$resp-header=`）**不能和上面那些选项同一行**，加载时会直接报错说明，
+   不会只执行一半。它们也是"吞整行"的，除非你写成 `/正则/` 形式。
+
+### 按响应内容拦（`$body=` / `$resp-header=`）
+
+广告服务器换域名、换路径很容易，换**载荷**很难。所以可以按回来的东西判定：
+
+```text
+||cdn.example^$body=/window\.__AD_SLOT_ID/
+||tracker.example^$resp-header=/^x-ad: 1/mi
+```
+
+- 写法：`/body=/pattern/flags`（`i` 忽略大小写、`g` 无意义、`\/` 转义斜杠；其它标志会被拒绝），或者直接写模式；
+- 同一行多个谓词是 **AND**；`@@` 加谓词表示"这个响应别拦"；`$important` 仍然压过例外；
+- 命中时文档返回本地 403 页、子资源返回 204，事件里写的是 **`matched on the response, not on the URL`**；
+- **请求已经发出去了**，被拦的是回到页面的答案——这一点和 URL 拦截不一样，别指望它省流量；
+- 只评估文本响应、必须完整收到、体上限 4 MiB；支持 gzip/deflate/br，zstd 不猜；
+- 走 `--serve` 的 HTTPS 必须先开 `--mitm`，否则连响应头都看不到。
+
+设计取舍与后续路线见 [规则层特征检测](rule-layer-detection.md)。
 
 不支持的语法（会被计入"跳过"并如实报告，不会猜着当拦截规则用）：
 `$denyallow`、`$urltransform`、`$permissions`、`/正则/` 形式的 URL 模式、`#%#` scriptlet 注入、
