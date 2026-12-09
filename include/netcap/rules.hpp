@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "netcap/cosmetic.hpp"
+#include "netcap/regex.hpp"
 #include "netcap/rewrite.hpp"
 
 namespace netcap {
@@ -117,6 +118,14 @@ struct Rule {
   std::vector<RewriteReplace> replaces;      ///< `$replace=/pattern/replacement/`
   std::vector<std::string> inject_css;       ///< `$css=...`: <style> before </head>
   std::vector<std::string> inject_script;    ///< `$script=...`: <script> before </head>
+  /// Response predicates: `$body=/re/` and `$resp-header=/re/`.  These are
+  /// netcap extensions, not Adblock Plus syntax.  A rule that carries one cannot
+  /// be decided from the URL: the proxy has to hold the response, run these
+  /// expressions over it, and only then decide.  That is the point -- an ad
+  /// server that rotates the path but not the payload is covered by one rule.
+  /// All expressions on one line must match (they are ANDed).
+  std::vector<Regex> body_patterns;         ///< against the decoded text body
+  std::vector<Regex> resp_header_patterns;  ///< against the raw response head
   /// Longest literal run inside the pattern, lower case.  Every match must
   /// contain it, so it lets the engine skip the rule without running the
   /// wildcard matcher.  See the literal index in RuleSet.
@@ -133,6 +142,8 @@ struct Rule {
   bool needs_context() const;
   /// True when the rule edits the response at all.
   bool has_response_modifiers() const;
+  /// True when this rule can only be decided once the response is in hand.
+  bool has_response_predicates() const;
   /// True when editing the response is the *only* thing the rule does, which
   /// means it must not be read as a block rule (matching AdGuard's semantics).
   bool is_response_only() const;
@@ -210,6 +221,16 @@ struct RuleDecision {
   std::string explain() const;
 };
 
+/// What a predicate rule gets to look at.  `head` is the raw response head;
+/// `body` is the body with chunked framing and Content-Encoding already undone,
+/// and is only consulted when `body_usable` is true (the proxy sets it for
+/// complete text responses; a partial, binary or oversized body is not).
+struct ResponseFacts {
+  std::string head;
+  std::string body;
+  bool body_usable = false;
+};
+
 /// A parsed filter list (or several of them merged).
 class RuleSet {
  public:
@@ -227,6 +248,18 @@ class RuleSet {
   /// The decision for one request: the most specific matching rule wins, with
   /// `$important` block rules overriding exceptions.
   RuleDecision decide(const RuleRequest& request) const;
+
+  /// True when a rule matching this request needs the response before it can be
+  /// decided (`$body=` / `$resp-header=`).  The caller uses it to decide whether
+  /// buffering the whole response is worth it; every other rule is answered by
+  /// decide() before the request is even forwarded.
+  bool response_predicate_may_apply(const RuleRequest& request) const;
+
+  /// The decision that needs the response itself.  Only rules carrying a
+  /// predicate take part, so this can never block a request that decide() let
+  /// through for a URL reason.  Precedence is the same: `$important` block beats
+  /// an exception, which beats an ordinary block.
+  RuleDecision decide_response(const RuleRequest& request, const ResponseFacts& facts) const;
 
   /// Turns the literal index on or off.  It is on by default; turning it off
   /// makes every generic rule run the wildcard matcher, which is exactly what

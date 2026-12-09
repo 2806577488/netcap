@@ -6630,6 +6630,143 @@ void test_rules(Ctx& c) {
     c.ok(rs.decide(script).action == RuleAction::Block, "$script blocks a script");
   }
 
+  c.section("filter lists: response predicates ($body, $resp-header)");
+  {
+    RuleSet rs;
+    std::string err;
+    const bool loaded = rs.load_text(
+        "||ads.example.com^$body=/var _0x[0-9a-f]{8}/\n"
+        "||beacon.example^$resp-header=/^x-ad:/i\n"
+        "||rotating.example^$body=adZoneId\n", &err);
+    c.ok(loaded, "a list with response predicates loads");
+
+    const RuleRequest ad = rule_request_from_url("https://ads.example.com/s/1.js", "news.org");
+    // The URL alone decides nothing: the predicate has not been evaluated yet, and
+    // answering "block" there would stop a request the rule never asked about.
+    c.ok(rs.decide(ad).action == RuleAction::None,
+         "a predicate rule does not block on the URL alone");
+    c.ok(rs.response_predicate_may_apply(ad), "the request is known to need the response");
+
+    ResponseFacts match;
+    match.head = "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\n\r\n";
+    match.body = "var _0x1a2b3c4d = 1;";
+    match.body_usable = true;
+    const RuleDecision hit = rs.decide_response(ad, match);
+    c.ok(hit.action == RuleAction::Block, "a matching body blocks the response");
+    c.ok(hit.rule != nullptr && hit.rule->line == 1, "the body rule is the one reported");
+
+    ResponseFacts miss = match;
+    miss.body = "var adSlot = 1;";
+    c.ok(rs.decide_response(ad, miss).action == RuleAction::None,
+         "a non-matching body does not block");
+
+    ResponseFacts unusable = match;
+    unusable.body_usable = false;  // binary, truncated or past the size ceiling
+    c.ok(rs.decide_response(ad, unusable).action == RuleAction::None,
+         "a body that cannot be inspected never fires the predicate");
+
+    const RuleRequest elsewhere = rule_request_from_url("https://other.example/s/1.js", "news.org");
+    c.ok(!rs.response_predicate_may_apply(elsewhere), "an unrelated URL needs no response buffer");
+    c.ok(rs.decide_response(elsewhere, match).action == RuleAction::None,
+         "an unrelated URL is not decided by the body");
+
+    const RuleRequest hdr = rule_request_from_url("https://beacon.example/hit", "news.org");
+    ResponseFacts h;
+    h.head = "HTTP/1.1 200 OK\r\nX-Ad: 1\r\n\r\n";
+    c.ok(rs.decide_response(hdr, h).action == RuleAction::Block,
+         "a response header predicate applies to the raw head");
+    h.head = "HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\n\r\n";
+    c.ok(rs.decide_response(hdr, h).action == RuleAction::None,
+         "a non-matching header does not block");
+
+    const RuleRequest bare = rule_request_from_url("https://rotating.example/x", "news.org");
+    ResponseFacts b;
+    b.head = "HTTP/1.1 200 OK\r\n\r\n";
+    b.body = "window.adZoneId = 'x';";
+    b.body_usable = true;
+    c.ok(rs.decide_response(bare, b).action == RuleAction::Block,
+         "the slash-less spelling is a plain pattern");
+  }
+
+  c.section("filter lists: response predicate precedence and rejection");
+  {
+    RuleSet rs;
+    rs.load_text(
+        "||track.example^$body=/tracker/\n"
+        "@@||track.example^$body=/opt-out/\n");
+    const RuleRequest req = rule_request_from_url("https://track.example/t.js", "news.org");
+    ResponseFacts facts;
+    facts.head = "HTTP/1.1 200 OK\r\n\r\n";
+    facts.body_usable = true;
+    facts.body = "tracker.init()";
+    c.ok(rs.decide_response(req, facts).action == RuleAction::Block, "the block rule fires");
+    facts.body = "tracker/opt-out()";
+    c.ok(rs.decide_response(req, facts).action == RuleAction::Allow,
+         "a predicate exception turns the block off");
+    facts.body = "nothing here";
+    c.ok(rs.decide_response(req, facts).action == RuleAction::None, "neither rule matches");
+
+    // A pattern that itself contains a slash must not be cut at the first one:
+    // that would turn a precise rule into a broad one without saying so.
+    RuleSet slashes;
+    std::string slash_why;
+    c.ok(slashes.load_text("||slash.example^$body=/tracker/opt-out/\n", &slash_why),
+         "a slash inside a pattern loads");
+    ResponseFacts sf;
+    sf.head = "HTTP/1.1 200 OK\r\n\r\n";
+    sf.body_usable = true;
+    const RuleRequest sr = rule_request_from_url("https://slash.example/a", "news.org");
+    sf.body = "x/tracker/opt-out/y";
+    c.ok(slashes.decide_response(sr, sf).action == RuleAction::Block,
+         "the whole pattern is used, not the first slash-delimited segment");
+    sf.body = "tracker/";
+    c.ok(slashes.decide_response(sr, sf).action == RuleAction::None,
+         "and the tail of the pattern is required too");
+
+    RuleSet important;
+    important.load_text(
+        "||track.example^$important,body=/tracker/\n"
+        "@@||track.example^$body=/tracker/\n");
+    facts.body = "tracker.init()";
+    c.ok(important.decide_response(req, facts).action == RuleAction::Block,
+         "$important beats a predicate exception");
+
+    // Each of these must be reported rather than half applied.
+    RuleSet bad;
+    std::string why;
+    c.ok(!bad.add_line("||x.example^$body=/a/,replace=/a/b/", &why),
+         "a predicate cannot also rewrite the response");
+    c.ok(why.find("cannot share a line") != std::string::npos, "and the reason says why");
+    c.ok(!bad.add_line("||x.example^$body=/a/,removeparam=utm_source", &why),
+         "a predicate cannot also strip a parameter");
+    c.ok(!bad.add_line("||x.example^$body=/(a+/", &why), "a bad pattern is refused at load time");
+    c.ok(!bad.add_line("||x.example^$body=", &why), "an empty predicate is refused");
+    c.ok(!bad.add_line("||x.example^$resp-header=", &why), "an empty header predicate is refused");
+    c.ok(!bad.add_line("||x.example^$body=/a/m", &why), "an unknown regex flag is refused");
+    c.ok(why.find("flag") != std::string::npos, "and the reason names the flag");
+
+    // A comma inside an expression must not split the option list, and the
+    // options after it must still mean what they meant before.
+    RuleSet commas;
+    c.ok(commas.load_text("||x.example^$body=/^a{1,3}$/,third-party\n", &why),
+         "a comma inside a predicate does not split the options");
+    const RuleRequest third = rule_request_from_url("https://x.example/a", "news.org");
+    const RuleRequest first = rule_request_from_url("https://x.example/a", "x.example");
+    ResponseFacts cf;
+    cf.head = "HTTP/1.1 200 OK\r\n\r\n";
+    cf.body_usable = true;
+    cf.body = "aaa";
+    c.ok(commas.decide_response(third, cf).action == RuleAction::Block,
+         "the predicate matches for a third party");
+    c.ok(commas.decide_response(first, cf).action == RuleAction::None,
+         "$third-party survived the comma and still excludes the first party");
+    cf.body = "aaaa";
+    c.ok(commas.decide_response(third, cf).action == RuleAction::None,
+         "the anchors are honoured, not just searched for");
+    c.ok(commas.decide(third).action == RuleAction::None,
+         "decide() still refuses to guess about a predicate rule");
+  }
+
   c.section("filter lists: exceptions, rewriting and options");
   {
     RuleSet rs;
