@@ -12,6 +12,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -244,6 +245,12 @@ Rule lists and the interception proxy:
                         which lets picking be switched without restarting the proxy
   --no-procedural       do not ship the cosmetic engine: `#?#`, `:has()`, `:upward()` and
                         `{ remove: true; }` rules are then read and counted but never applied
+  A rule can also decide on the response instead of the URL (netcap extension):
+    ||example.com^$body=/var _0x[0-9a-f]{8}/    block when the text body matches
+    ||example.com^$resp-header=/^x-ad:/i        block when the response head matches
+  Both are one-per-line (they swallow the rest and cannot share a line with
+  $replace/$css/...).  By the time they fire the request has already been sent:
+  what is stopped is the answer reaching the page.
   --rules-check         parse --rules, report what was understood and what was skipped, then exit
   --check-rule <line>   validate one rule line: exits 0 for a comment, a network rule or an
                         element hiding rule, and 1 with the reason for anything rejected

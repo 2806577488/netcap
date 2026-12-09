@@ -232,6 +232,10 @@ const char* rule_action_name(RuleAction action) {
 }
 
 RuleAction Rule::action() const {
+  // A predicate rule is decided later, with the response in hand.  Answering
+  // "block" here would stop a request the predicate was never given a chance to
+  // inspect, which is the opposite of what the rule asks for.
+  if (has_response_predicates()) return RuleAction::None;
   if (allow) return RuleAction::Allow;
   if (!redirect.empty()) return RuleAction::Redirect;
   if (!removeparam.empty()) return RuleAction::Modify;
@@ -239,6 +243,10 @@ RuleAction Rule::action() const {
   // "block" here would take the whole page down instead of cleaning it up.
   if (is_response_only()) return RuleAction::None;
   return RuleAction::Block;
+}
+
+bool Rule::has_response_predicates() const {
+  return !body_patterns.empty() || !resp_header_patterns.empty();
 }
 
 bool Rule::has_response_modifiers() const {
@@ -331,13 +339,19 @@ bool known_option_key(const std::string& key) {
       "popup", "elemhide", "generichide", "genericblock", "specifichide", "domain",
       "from", "removeparam", "queryprune", "redirect", "redirect-rule", "header",
       "csp", "removeheader", "remove-header", "removecookie", "remove-cookies",
-      "replace", "css", "script", "urltransform", "permissions", "badfilter"};
+      "replace", "css", "script", "urltransform", "permissions", "badfilter",
+      "body", "resp-header"};
   for (const char* candidate : kKeys) {
     if (key == candidate) return true;
   }
   ResourceType type = ResourceType::Other;
   return resource_type_from_string(key, &type);
 }
+
+/// Defined below, next to compile_predicate(): locates the closing slash of a
+/// `/pattern/flags` value.  Declared here because split_options() needs it.
+bool find_slash_pattern_end(const std::string& text, std::size_t open, std::size_t limit,
+                            std::size_t* close);
 
 /// Options are everything after a `$` that parses cleanly.  A `$` inside a URL
 /// pattern is common enough that a failed parse must leave it alone.
@@ -360,6 +374,27 @@ std::vector<std::string> split_options(const std::string& text) {
     const std::size_t eq = seg.find('=');
     if (eq != std::string::npos) {
       const std::string key = to_lower(trim(seg.substr(0, eq)));
+      // `$body` / `$resp-header` are regular expressions, so a comma inside one
+      // (`/a{1,3}/`) must not split the option list.  The slash form is
+      // therefore bounded by its own closing slash, which keeps everything
+      // after it -- `$body=/a{1,3}/,third-party` -- ordinary options.  Written
+      // without slashes the value really is free text and does swallow the rest
+      // of the line, exactly like `$replace`.
+      if (key == "body" || key == "resp-header") {
+        const std::size_t value_at = start + eq + 1;
+        std::size_t close = 0;
+        if (value_at < text.size() && text[value_at] == '/' &&
+            find_slash_pattern_end(text, value_at, text.size(), &close)) {
+          std::size_t end = close + 1;
+          while (end < text.size() && (text[end] == 'i' || text[end] == 'g')) ++end;
+          out.push_back(text.substr(start, end - start));
+          if (end >= text.size() || text[end] != ',') return out;
+          start = end + 1;
+          continue;
+        }
+        out.push_back(text.substr(start));
+        return out;
+      }
       if (key == "css" || key == "script" || key == "replace" || key == "csp" ||
           key == "header") {
         out.push_back(text.substr(start));
@@ -421,6 +456,86 @@ bool parse_replace_value(const std::string& value, RewriteReplace* out, std::str
   Regex compiled;
   if (!Regex::compile(pattern, &compiled, &error)) {
     *reason = "bad $replace pattern: " + error;
+    return false;
+  }
+  return true;
+}
+
+/// Finds the closing slash of a `/pattern/flags` value whose opening slash is at
+/// `open`.  A slash only closes the pattern when nothing but `i`/`g` follows it
+/// before the end of the text or the next comma -- otherwise a pattern that
+/// itself contains a slash (`/tracker/opt-out/`) would be cut in half at the
+/// first one, which silently turns a precise rule into a broad one.
+bool find_slash_pattern_end(const std::string& text, std::size_t open, std::size_t limit,
+                            std::size_t* close) {
+  for (std::size_t i = open + 1; i < limit; ++i) {
+    if (text[i] == '\\') {
+      ++i;  // an escaped character, `\/` included, is never the closing slash
+      continue;
+    }
+    if (text[i] != '/') continue;
+    std::size_t flags = i + 1;
+    while (flags < limit && (text[flags] == 'i' || text[flags] == 'g')) ++flags;
+    if (flags == limit || text[flags] == ',') {
+      *close = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+/// `$body=/pattern/i` and `$resp-header=/pattern/i`: netcap extensions that make
+/// a rule look at the response instead of the URL.
+///
+/// Two spellings are accepted, because a filter list is written by hand:
+///   * `/pattern/flags` - the same shape as `$replace`, with `i` for
+///     case-insensitive and `g` accepted and ignored (matching is a search, not
+///     a replacement); `\/` means a literal slash;
+///   * anything else - the whole value is the pattern, `(?i)` sets the flag.
+/// The pattern is compiled here so a bad one is reported when the list loads,
+/// not while a page is being served.
+bool compile_predicate(const std::string& value, Regex* out, std::string* reason) {
+  if (value.empty()) {
+    *reason = "an empty response predicate would match everything; give it a pattern";
+    return false;
+  }
+  std::string pattern = value;
+  bool case_insensitive = false;
+  if (pattern.size() >= 2 && pattern[0] == '/') {
+    std::size_t close = 0;
+    if (find_slash_pattern_end(pattern, 0, pattern.size(), &close)) {
+      for (std::size_t i = close + 1; i < pattern.size(); ++i) {
+        if (pattern[i] == 'i') case_insensitive = true;
+      }
+      pattern = pattern.substr(1, close - 1);
+    } else {
+      // It ends like `/pattern/flags` but the trailing letters are not flags we
+      // know.  Compiling the slashes into the pattern would silently never match,
+      // so say what is wrong instead.
+      const std::size_t last = pattern.rfind('/');
+      if (last != std::string::npos && last + 1 < pattern.size()) {
+        bool letters_only = true;
+        for (std::size_t i = last + 1; i < pattern.size(); ++i) {
+          const char c = pattern[i];
+          if (c < 'a' || c > 'z') {
+            letters_only = false;
+            break;
+          }
+        }
+        if (letters_only) {
+          *reason = "unknown response predicate flag in '" + value + "' (only i and g)";
+          return false;
+        }
+      }
+    }
+  }
+  if (pattern.empty()) {
+    *reason = "an empty response predicate would match everything; give it a pattern";
+    return false;
+  }
+  std::string error;
+  if (!Regex::compile(case_insensitive ? "(?i)" + pattern : pattern, out, &error)) {
+    *reason = "bad response predicate: " + error;
     return false;
   }
   return true;
@@ -499,6 +614,21 @@ bool parse_options(const std::string& text, Rule* rule, std::string* reason) {
         return false;
       }
       rule->set_headers.push_back(trim(raw_value));
+    } else if (name == "body" || name == "resp-header") {
+      // netcap extension: a predicate on the response, not on the URL.  The
+      // request is let through and the *answer* decides -- which is the only way
+      // to cover a server that rotates the path but not the payload.
+      Regex compiled;
+      std::string why;
+      if (!compile_predicate(raw_value, &compiled, &why)) {
+        *reason = why;
+        return false;
+      }
+      if (name == "body") {
+        rule->body_patterns.push_back(compiled);
+      } else {
+        rule->resp_header_patterns.push_back(compiled);
+      }
     } else if (name == "csp") {
       // A bare `$csp` is the classic "stop the page from loading anything it
       // did not ship itself" rule.
@@ -571,6 +701,18 @@ bool parse_options(const std::string& text, Rule* rule, std::string* reason) {
       }
     }
     (void)bare;
+  }
+  // A predicate rule is decided after the response arrives; every other option
+  // is decided before the request goes out.  Mixing them on one line would need
+  // a second, conditional rewrite pass, so it is refused rather than half
+  // honoured: a list that silently drops half of a rule is worse than one that
+  // reports the line.
+  if (rule->has_response_predicates() &&
+      (rule->has_response_modifiers() || !rule->redirect.empty() || !rule->removeparam.empty())) {
+    *reason =
+        "a response predicate ($body/$resp-header) cannot share a line with "
+        "$replace/$css/$script/$csp/$header/$redirect/$removeparam; write two rules";
+    return false;
   }
   return true;
 }
@@ -828,6 +970,11 @@ bool RuleSet::add_line(const std::string& line, std::string* reason) {
       rule.replaces = probe.replaces;
       rule.inject_css = probe.inject_css;
       rule.inject_script = probe.inject_script;
+      // The response predicates have to travel too: without these two lines the
+      // rule loads as a plain URL block rule, which is both wrong (it would stop
+      // the request) and dangerous (a predicate is meant to be conservative).
+      rule.body_patterns = probe.body_patterns;
+      rule.resp_header_patterns = probe.resp_header_patterns;
       break;
     }
     // A `$` that is not an option list is part of the URL pattern (query
@@ -1213,7 +1360,7 @@ RuleDecision RuleSet::decide(const RuleRequest& request) const {
       if (it == host_index_.end()) continue;
       for (const std::size_t idx : it->second) {
         const Rule& rule = rules_[idx];
-        if (rule.is_response_only()) continue;  // handled by collect_response_rewrite
+        if (rule.is_response_only() || rule.has_response_predicates()) continue;
         if (!rule_matches(rule, request, lower_url)) continue;
         if (rule.important && !rule.allow) {
           if (!first_important) first_important = &rule;
@@ -1227,7 +1374,7 @@ RuleDecision RuleSet::decide(const RuleRequest& request) const {
   }
   for (const std::size_t idx : candidates) {
     const Rule& rule = rules_[idx];
-    if (rule.is_response_only()) continue;
+    if (rule.is_response_only() || rule.has_response_predicates()) continue;
     if (!rule_matches(rule, request, lower_url)) continue;
     if (rule.important && !rule.allow) {
       if (!first_important) first_important = &rule;
@@ -1254,6 +1401,7 @@ bool RuleSet::collect_response_rewrite(const RuleRequest& request, ResponseRewri
   const std::string lower_url = to_lower(request.url);
   const auto consider = [&](const Rule& rule) {
     if (rule.allow || !rule.has_response_modifiers()) return;
+    if (rule.has_response_predicates()) return;  // handled by decide_response()
     if (!rule_matches(rule, request, lower_url)) return;
     for (const std::string& header : rule.set_headers) out->set_headers.push_back(header);
     for (const std::string& name : rule.remove_headers) out->remove_headers.push_back(name);
@@ -1280,6 +1428,89 @@ bool RuleSet::collect_response_rewrite(const RuleRequest& request, ResponseRewri
   }
   for (const std::size_t idx : candidates) consider(rules_[idx]);
   return any;
+}
+
+bool RuleSet::response_predicate_may_apply(const RuleRequest& request) const {
+  if (rules_.empty()) return false;
+  const std::string lower_url = to_lower(request.url);
+  const auto applies = [&](const Rule& rule) {
+    return rule.has_response_predicates() && rule_matches(rule, request, lower_url);
+  };
+  std::vector<std::size_t> candidates;
+  collect_candidates(lower_url, &candidates);
+  if (!request.host.empty()) {
+    for (const std::string& candidate : parent_domains(request.host)) {
+      const auto it = host_index_.find(candidate);
+      if (it == host_index_.end()) continue;
+      for (const std::size_t idx : it->second) {
+        if (applies(rules_[idx])) return true;
+      }
+    }
+  }
+  for (const std::size_t idx : candidates) {
+    if (applies(rules_[idx])) return true;
+  }
+  return false;
+}
+
+RuleDecision RuleSet::decide_response(const RuleRequest& request,
+                                      const ResponseFacts& facts) const {
+  RuleDecision out;
+  if (rules_.empty()) return out;
+  const std::string lower_url = to_lower(request.url);
+  const Rule* first_allow = nullptr;
+  const Rule* first_block = nullptr;
+  const Rule* first_important = nullptr;
+  // Every expression on one line is ANDed: a rule that names both a header and
+  // a payload marker means "this response", not "either of those".
+  const auto predicate_matches = [&](const Rule& rule) {
+    for (const Regex& re : rule.resp_header_patterns) {
+      if (!re.matches(facts.head)) return false;
+    }
+    if (!rule.body_patterns.empty()) {
+      // A predicate that cannot be evaluated must not fire.  A truncated, binary
+      // or oversized body is exactly that case, and guessing would block pages
+      // for a reason the log could not explain.
+      if (!facts.body_usable) return false;
+      for (const Regex& re : rule.body_patterns) {
+        if (!re.matches(facts.body)) return false;
+      }
+    }
+    return true;
+  };
+  const auto consider = [&](const Rule& rule) {
+    if (!rule.has_response_predicates()) return;
+    if (!rule_matches(rule, request, lower_url)) return;
+    if (!predicate_matches(rule)) return;
+    if (rule.important && !rule.allow) {
+      if (!first_important) first_important = &rule;
+    } else if (rule.allow) {
+      if (!first_allow) first_allow = &rule;
+    } else if (!first_block) {
+      first_block = &rule;
+    }
+  };
+  std::vector<std::size_t> candidates;
+  collect_candidates(lower_url, &candidates);
+  if (!request.host.empty()) {
+    for (const std::string& candidate : parent_domains(request.host)) {
+      const auto it = host_index_.find(candidate);
+      if (it == host_index_.end()) continue;
+      for (const std::size_t idx : it->second) consider(rules_[idx]);
+    }
+  }
+  for (const std::size_t idx : candidates) consider(rules_[idx]);
+
+  // Same precedence as decide(): `$important` beats an exception, an exception
+  // beats an ordinary block.  An exception here means "let this response
+  // through untouched", which is why Allow is returned rather than None.
+  const Rule* chosen =
+      first_important ? first_important : (first_allow ? first_allow : first_block);
+  if (chosen == nullptr) return out;
+  out.action = chosen->allow ? RuleAction::Allow : RuleAction::Block;
+  out.rule = chosen;
+  out.allowed_by_exception = chosen->allow;
+  return out;
 }
 
 std::string RuleSet::cosmetic_css(const std::string& document_host, std::string* source,
@@ -1469,12 +1700,16 @@ std::string rule_syntax_help() {
          "  $replace=/ads/ad/gi      edit the response body with a regular expression\n"
          "  $css=body{display:none}  inject a <style> before </head>\n"
          "  $script=console.log(1)   inject a <script> before </head>\n"
+          "  $body=/pattern/i         netcap extension: block when the decoded text body matches\n"
+          "  $resp-header=/pattern/i  netcap extension: block when the response head matches\n"
          "  ! comment            [Adblock Plus 2.0] header lines are skipped\n"
          "  hosts files          \"0.0.0.0 ads.example.com\" or one host per line\n"
          "Notes\n"
          "  $css, $script, $replace, $csp and $header take free text, so they swallow\n"
          "  the rest of the line: write them last, and put one per rule.\n"
          "  Response options only rewrite; a rule with just those never blocks.\n"
+          "  Predicate rules ($body, $resp-header) are decided after the response arrives:\n"
+          "  one per line, no other option, and the request has already been sent.\n"
          "  not supported        lookaround/backreference regexps, /.../ URL patterns,\n"
          "                       zstd bodies, ranged or streamed responses\n";
 }

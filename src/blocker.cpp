@@ -15,6 +15,7 @@
 
 #include "netcap/p256.hpp"
 #include "netcap/rules.hpp"
+#include "netcap/brotli.hpp"
 #include "netcap/tls13.hpp"
 #include "netcap/tls12.hpp"
 #include "netcap/httpframe.hpp"
@@ -798,6 +799,50 @@ bool read_full_response(const std::function<int(std::string*)>& pull, const std:
   if (rest.size() > kMaxResponseBody) framed = false;
   *complete = framed;
   *body = rest;
+  return true;
+}
+
+// What a `$body=` predicate is allowed to look at: chunked framing removed, the
+// Content-Encoding undone, text only, and bounded.  Returns false when the body
+// cannot be inspected honestly (binary, truncated, an encoding we do not decode,
+// or past the ceiling), because a predicate that cannot be evaluated must never
+// fire -- guessing would block a page for a reason the log could not explain.
+// 4 MiB is the same order as the response ceiling the rewrite path already has;
+// the regular expressions are linear, so the size is the only real cost.
+constexpr std::size_t kMaxPredicateBody = 4u * 1024u * 1024u;
+
+bool decode_for_predicates(const std::string& head, const std::string& body,
+                           std::string* out) {
+  out->clear();
+  ResponseHead parsed;
+  std::string why;
+  if (!parse_response_head(head, &parsed, &why)) return false;
+  if (!response_body_is_text(parsed)) return false;
+  if (body.empty()) return true;  // an empty body is still a body: `^$` may match
+  if (body.size() > kMaxPredicateBody) return false;
+  std::string plain;
+  if (parsed.chunked) {
+    if (!chunked_decode(body, &plain, &why)) return false;
+  } else {
+    plain = body;
+  }
+  if (plain.size() > kMaxPredicateBody) return false;
+  if (parsed.content_encoding.empty()) {
+    *out = std::move(plain);
+    return true;
+  }
+  if (parsed.content_encoding == "gzip" || parsed.content_encoding == "x-gzip" ||
+      parsed.content_encoding == "deflate") {
+    if (!inflate_body(parsed.content_encoding, plain, out, &why)) return false;
+  } else if (parsed.content_encoding == "br") {
+    if (!brotli_decompress(plain, out, &why)) return false;
+  } else {
+    return false;  // zstd and anything else: not decoded, so not inspected
+  }
+  if (out->size() > kMaxPredicateBody) {
+    out->clear();
+    return false;
+  }
   return true;
 }
 
@@ -2127,6 +2172,11 @@ struct InterceptProxy::Impl {
     ResponseRewrite rewrite;
     bool rewrite_wanted = have_request && rules != nullptr &&
                           rules->collect_response_rewrite(request, &rewrite) && !rewrite.empty();
+    // A `$body=` / `$resp-header=` rule cannot answer from the URL: it needs the
+    // whole response in hand.  Buffering is a real cost, so it is only paid when
+    // a rule that actually matches this request carries a predicate.
+    const bool predicate_possible =
+        have_request && rules != nullptr && rules->response_predicate_may_apply(request);
     // Cosmetic rules (`##selector`) hide elements instead of blocking requests.
     // Only a document can carry a <style>, so the selector list for this host is
     // handed to the same rewriting pass that `$css` uses; `apply_response_rewrite`
@@ -2187,7 +2237,7 @@ struct InterceptProxy::Impl {
     // hang up on the client.
     bool origin_reusable = false;
     bool client_reusable = false;
-    if (!rewrite_wanted) {
+    if (!rewrite_wanted && !predicate_possible) {
       const RelayEnd end = relay_framed_plain(upstream, client, req.method, client_keep_alive,
                                               &upstream_status, &relayed, &origin_reusable,
                                               &client_reusable, &why);
@@ -2227,6 +2277,44 @@ struct InterceptProxy::Impl {
         socket_close(client);
         return false;
       }
+      // Where a predicate rule gets its say.  The request has already reached the
+      // origin: what this stops is the answer reaching the page.  The event says
+      // exactly that, because "blocked" on its own would overstate it.
+      if (predicate_possible && complete && rules != nullptr) {
+        ResponseFacts facts;
+        facts.head = head;
+        facts.body_usable = decode_for_predicates(head, body, &facts.body);
+        const RuleDecision late = rules->decide_response(request, facts);
+        if (late.action == RuleAction::Block) {
+          const bool document =
+              request.type == ResourceType::Document ||
+              (late.rule != nullptr &&
+               std::find(late.rule->types.begin(), late.rule->types.end(),
+                         ResourceType::Document) != late.rule->types.end());
+          std::string reply;
+          if (document) {
+            std::string stub = cfg.stub_body;
+            if (stub.empty()) {
+              stub = "<!doctype html><meta charset=\"utf-8\"><title>blocked by netcap</title>"
+                     "<h1>Blocked by netcap</h1><p>" + request.url + "</p>";
+              if (late.rule != nullptr) stub += "<pre>" + late.rule->raw + "</pre>";
+            }
+            reply = local_response(403, "Forbidden", stub, "", "text/html; charset=utf-8");
+          } else {
+            reply = local_response(204, "No Content", "", "", "text/plain");
+          }
+          send_all(client, reply);
+          event.action = InterceptAction::Block;
+          event.rule = late.rule != nullptr ? late.rule->raw : std::string();
+          event.status = document ? 403 : 204;
+          event.response_bytes = reply.size();
+          event.detail = "matched on the response, not on the URL";
+          record(event);
+          socket_close(upstream);
+          socket_close(client);
+          return false;
+        }
+      }
       ResponseHead head_parsed;
       ResponseRewriteReport report;
       std::string rewrite_why;
@@ -2234,7 +2322,7 @@ struct InterceptProxy::Impl {
       // HTTP/3 is invisible to an HTTP proxy, so drop the Alt-Svc advertisement.
       // The head goes out as it arrived: QUIC stays available to the browser,
       // and an unwanted QUIC connection is stopped at its Initial packet.
-      if (complete && parse_response_head(head, &head_parsed, &rewrite_why) &&
+      if (rewrite_wanted && complete && parse_response_head(head, &head_parsed, &rewrite_why) &&
           apply_response_rewrite(rewrite, &head_parsed, &body, &report, &rewrite_why)) {
         outgoing = head_parsed.serialize() + body;
         event.status = head_parsed.status;
@@ -3175,6 +3263,10 @@ struct InterceptProxy::Impl {
         ResponseRewrite rewrite;
         bool rewrite_wanted = have_request && rules != nullptr &&
                               rules->collect_response_rewrite(request, &rewrite) && !rewrite.empty();
+        // Same as the plaintext path: a predicate rule needs the response, so the
+        // message is buffered only when one that matches this request exists.
+        const bool predicate_possible =
+            have_request && rules != nullptr && rules->response_predicate_may_apply(request);
         // Same cosmetic injection as the plaintext path: the page's ad slots are
         // hidden with one <style>, and everything that is not text is left alone.
         if (have_request && rules != nullptr) {
@@ -3236,7 +3328,7 @@ struct InterceptProxy::Impl {
         bool client_reusable = false;
         mitm_trace("relay start", trace_t);
         trace_t = now_unix_us();
-        if (!rewrite_wanted) {
+        if (!rewrite_wanted && !predicate_possible) {
           const RelayEnd end =
               relay_framed_response(&link, &server, cio, req.method, &status, &relayed, &why);
           reusable = end == RelayEnd::Keep && !use_tls12;
@@ -3275,6 +3367,55 @@ struct InterceptProxy::Impl {
             event.status = 502;
             tls_send_local(&server, cio, 502, "Bad Gateway", "netcap: " + read_why + "\n", "text/plain");
           } else {
+            // Predicate rule, same meaning as the plaintext path: the request
+            // went out, the answer is what never arrives.
+            if (predicate_possible && complete && rules != nullptr) {
+              ResponseFacts facts;
+              facts.head = head;
+              facts.body_usable = decode_for_predicates(head, body, &facts.body);
+              const RuleDecision late = rules->decide_response(request, facts);
+              if (late.action == RuleAction::Block) {
+                const bool document =
+                    request.type == ResourceType::Document ||
+                    (late.rule != nullptr &&
+                     std::find(late.rule->types.begin(), late.rule->types.end(),
+                               ResourceType::Document) != late.rule->types.end());
+                std::string reply;
+                if (document) {
+                  std::string stub = cfg.stub_body;
+                  if (stub.empty()) {
+                    stub = "<!doctype html><meta charset=\"utf-8\"><title>blocked by netcap</title>"
+                           "<h1>Blocked by netcap</h1><p>" + request.url + "</p>";
+                    if (late.rule != nullptr) stub += "<pre>" + late.rule->raw + "</pre>";
+                  }
+                  reply = local_response(403, "Forbidden", stub, "", "text/html; charset=utf-8");
+                } else {
+                  reply = local_response(204, "No Content", "", "", "text/plain");
+                }
+                const Bytes bytes(reply.begin(), reply.end());
+                if (!server.write_app(cio, bytes, &why)) {
+                  event.action = InterceptAction::Cancelled;
+                  event.detail = "the client closed before the block page was sent";
+                } else {
+                  event.action = InterceptAction::Block;
+                  event.rule = late.rule != nullptr ? late.rule->raw : std::string();
+                  event.status = document ? 403 : 204;
+                  event.response_bytes = reply.size();
+                  event.detail = "matched on the response, not on the URL";
+                }
+                mitm_trace("relay done", trace_t);
+                {
+                  std::lock_guard<std::mutex> lock(mu);
+                  stats.bytes_in += event.request_bytes;
+                  stats.bytes_out += event.response_bytes;
+                }
+                record(event);
+                socket_close(upstream);
+                server.send_close_notify(cio, nullptr);
+                socket_close(client);
+                return;
+              }
+            }
             ResponseHead head_parsed;
             ResponseRewriteReport report;
             std::string rewrite_why;
@@ -3290,7 +3431,7 @@ struct InterceptProxy::Impl {
             // HTTP/3 is invisible to an HTTP proxy, so drop the Alt-Svc advertisement.
           // The head goes out as it arrived: QUIC stays available to the browser,
           // and an unwanted QUIC connection is stopped at its Initial packet.
-          if (complete && parse_response_head(head, &head_parsed, &rewrite_why) &&
+          if (rewrite_wanted && complete && parse_response_head(head, &head_parsed, &rewrite_why) &&
                 apply_response_rewrite(rewrite, &head_parsed, &body, &report, &rewrite_why)) {
               outgoing_response = head_parsed.serialize() + body;
               if (framed_ok && req.keep_alive) {
